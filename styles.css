@@ -192,64 +192,9 @@ body {
 .dropzone:focus-visible,
 .strip-select:focus-visible,
 .strip-remove:focus-visible,
-input[type="checkbox"]:focus-visible,
-.file-btn:has(input:focus-visible),
-.options-menu > summary:focus-visible {
+.file-btn:has(input:focus-visible) {
   outline: 2px solid var(--primary);
   outline-offset: 2px;
-}
-
-.options-menu {
-  position: relative;
-}
-
-.options-menu > summary {
-  list-style: none;
-}
-
-.options-menu > summary::-webkit-details-marker {
-  display: none;
-}
-
-.menu-popover {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 6px);
-  z-index: 30;
-  width: 224px;
-  background: var(--panel);
-  border: 1px solid var(--border-strong);
-  border-radius: 6px;
-  padding: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.menu-btn {
-  width: 100%;
-  justify-content: flex-start;
-}
-
-.menu-sep {
-  height: 1px;
-  background: var(--border);
-  margin: 2px 0;
-}
-
-.check-row {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 12px;
-  color: var(--muted);
-  cursor: pointer;
-  padding: 2px;
-}
-
-.check-row input[type="checkbox"] {
-  accent-color: var(--primary);
-  cursor: pointer;
 }
 
 .progress-track {
@@ -312,15 +257,7 @@ input[type="checkbox"]:focus-visible,
   margin-bottom: 16px;
 }
 
-.dropzone-actions {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.preview-canvas {
+.preview-img {
   max-width: 100%;
   max-height: 100%;
   object-fit: contain;
@@ -334,11 +271,13 @@ input[type="checkbox"]:focus-visible,
   --split: 50%;
 }
 
-.compare-canvas {
+.compare-img {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
+  object-fit: fill;
+  pointer-events: none;
   display: block;
 }
 
@@ -398,20 +337,6 @@ input[type="checkbox"]:focus-visible,
 .compare-wrap:has(.compare-slider:focus-visible) .compare-knob {
   outline: 2px solid #ffffff;
   outline-offset: 2px;
-}
-
-.mode-bar {
-  position: absolute;
-  bottom: 14px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 15;
-  display: flex;
-  gap: 4px;
-  padding: 4px;
-  background: var(--panel);
-  border: 1px solid var(--border-strong);
-  border-radius: 6px;
 }
 
 .filmstrip {
@@ -504,10 +429,6 @@ input[type="checkbox"]:focus-visible,
 
   .stage {
     padding: 10px;
-  }
-
-  .mode-bar {
-    bottom: 10px;
   }
 }
 

@@ -1,27 +1,9 @@
-import {
-  computeCropBox,
-  detectWatermarks,
-  featherMask512,
-  rasterizeMarkMask512,
-} from "./detector.js";
-
-const MODEL_URL = "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx";
-const CACHE_NAME = "xoa-logo-gemini-v1";
-const ORT_WASM_BASE = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
-
 const el = {
   statusDot: document.getElementById("statusDot"),
   statusSpinner: document.getElementById("statusSpinner"),
   statusText: document.getElementById("statusText"),
   btnAddMore: document.getElementById("btnAddMore"),
   fileInput: document.getElementById("fileInput"),
-  optionsMenu: document.getElementById("optionsMenu"),
-  folderInput: document.getElementById("folderInput"),
-  modelFileInput: document.getElementById("modelFileInput"),
-  optForceLarge: document.getElementById("optForceLarge"),
-  optForceAi: document.getElementById("optForceAi"),
-  btnRerun: document.getElementById("btnRerun"),
-  btnClear: document.getElementById("btnClear"),
   btnDownloadZip: document.getElementById("btnDownloadZip"),
   btnDownloadOne: document.getElementById("btnDownloadOne"),
   progressTrack: document.getElementById("progressTrack"),
@@ -29,28 +11,26 @@ const el = {
   stage: document.getElementById("stage"),
   dropzone: document.getElementById("dropzone"),
   btnPickEmpty: document.getElementById("btnPickEmpty"),
-  btnPickFolderEmpty: document.getElementById("btnPickFolderEmpty"),
-  previewCanvas: document.getElementById("previewCanvas"),
+  previewImg: document.getElementById("previewImg"),
   compareWrap: document.getElementById("compareWrap"),
-  compareBeforeCanvas: document.getElementById("compareBeforeCanvas"),
-  compareAfterCanvas: document.getElementById("compareAfterCanvas"),
+  compareBeforeImg: document.getElementById("compareBeforeImg"),
+  compareAfterImg: document.getElementById("compareAfterImg"),
   compareSlider: document.getElementById("compareSlider"),
-  modeBar: document.getElementById("modeBar"),
-  btnModeDiff: document.getElementById("btnModeDiff"),
-  btnModeZoom: document.getElementById("btnModeZoom"),
-  btnModeClean: document.getElementById("btnModeClean"),
   filmstrip: document.getElementById("filmstrip"),
 };
 
-let ortSession = null;
-let modelLoadPromise = null;
+const worker = new Worker("./worker.js", { type: "module" });
+
+let modelReady = false;
 let queue = [];
 let selectedId = null;
-let viewMode = "diff"; // "diff" | "zoom" | "clean"
+let activeJobId = null;
 let splitPct = 50;
-let isRunning = false;
-let rerunPending = false;
 let nextId = 1;
+
+function isValidImageName(name) {
+  return /\.(png|jpe?g|webp)$/i.test(name) && !/_sach\.png$/i.test(name);
+}
 
 function setStatus(state, text, spinning = false) {
   el.statusDot.className = "status-dot" + (state ? ` ${state}` : "");
@@ -67,211 +47,22 @@ function setProgress(visible, pct = 0) {
   }
 }
 
-async function createOrtSession(modelBytes) {
-  ort.env.wasm.wasmPaths = ORT_WASM_BASE;
-  ort.env.wasm.numThreads = 1;
-  return ort.InferenceSession.create(modelBytes, { executionProviders: ["wasm"] });
-}
-
-async function fetchModelWithCache() {
-  if (typeof caches !== "undefined") {
-    const cache = await caches.open(CACHE_NAME);
-    const hit = await cache.match(MODEL_URL);
-    if (hit) {
-      setStatus("", "Đang nạp model...", true);
-      return new Uint8Array(await hit.arrayBuffer());
-    }
-  }
-
-  setStatus("", "Đang tải model (~198 MB)...", true);
-  setProgress(true, 0);
-  const resp = await fetch(MODEL_URL);
-  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-
-  const total = Number(resp.headers.get("content-length") || 208044816);
-  const reader = resp.body.getReader();
-  const chunks = [];
-  let received = 0;
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    received += value.byteLength;
-    const pct = Math.min(100, Math.round((received / total) * 100));
-    setStatus("", `Đang tải model ${pct}%`, true);
-    setProgress(true, pct);
-  }
-
-  const merged = new Uint8Array(received);
-  let offset = 0;
-  for (const c of chunks) {
-    merged.set(c, offset);
-    offset += c.byteLength;
-  }
-
-  if (typeof caches !== "undefined") {
-    try {
-      const cache = await caches.open(CACHE_NAME);
-      await cache.put(MODEL_URL, new Response(merged, { headers: { "Content-Type": "application/octet-stream" } }));
-    } catch (_) {
-      // Ignore quota errors
-    }
-  }
-  return merged;
-}
-
-async function ensureModelLoaded(localFile = null) {
-  if (ortSession && !localFile) return ortSession;
-  if (modelLoadPromise && !localFile) return modelLoadPromise;
-
-  const task = (async () => {
-    try {
-      let bytes;
-      if (localFile) {
-        setStatus("", `Đang nạp ${localFile.name}...`, true);
-        bytes = new Uint8Array(await localFile.arrayBuffer());
-      } else {
-        bytes = await fetchModelWithCache();
-      }
-      setStatus("", "Đang khởi tạo AI...", true);
-      ortSession = await createOrtSession(bytes);
-      setProgress(false);
-      setStatus("ready", "Sẵn sàng", false);
-      return ortSession;
-    } catch (err) {
-      setProgress(false);
-      setStatus("error", `Lỗi model: ${err.message}`, false);
-      throw err;
-    } finally {
-      modelLoadPromise = null;
-    }
-  })();
-
-  if (!localFile) modelLoadPromise = task;
-  return task;
-}
-
-async function decodeImageFile(file) {
-  const bmp = await createImageBitmap(file);
-  const w = bmp.width;
-  const h = bmp.height;
-  const canvas = document.createElement("canvas");
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  ctx.drawImage(bmp, 0, 0);
-  bmp.close();
-  const imgData = ctx.getImageData(0, 0, w, h);
-  return { w, h, origRgba: new Uint8ClampedArray(imgData.data) };
-}
-
-async function runLamaPatch(sess, rgba, w, h, mark) {
-  const { x: cropX, y: cropY, cw, ch, padded } = computeCropBox(w, h, mark);
-  const mask512 = rasterizeMarkMask512(mark, cropX, cropY);
-  const feather = featherMask512(mask512);
-
-  const patchRgb = new Uint8ClampedArray(512 * 512 * 3);
-  for (let py = 0; py < 512; py++) {
-    let sy = cropY + py;
-    if (padded && sy >= h) sy = Math.max(0, 2 * h - sy - 2);
-    for (let px = 0; px < 512; px++) {
-      let sx = cropX + px;
-      if (padded && sx >= w) sx = Math.max(0, 2 * w - sx - 2);
-      const sIdx = (sy * w + sx) * 4;
-      const dIdx = (py * 512 + px) * 3;
-      patchRgb[dIdx] = rgba[sIdx];
-      patchRgb[dIdx + 1] = rgba[sIdx + 1];
-      patchRgb[dIdx + 2] = rgba[sIdx + 2];
-    }
-  }
-
-  const hw = 512 * 512;
-  const imgData = new Float32Array(3 * hw);
-  const maskData = new Float32Array(hw);
-  for (let i = 0; i < hw; i++) {
-    const p = i * 3;
-    imgData[i] = patchRgb[p] / 255.0;
-    imgData[hw + i] = patchRgb[p + 1] / 255.0;
-    imgData[2 * hw + i] = patchRgb[p + 2] / 255.0;
-    maskData[i] = mask512[i] > 0.5 ? 1.0 : 0.0;
-  }
-
-  const imgTensor = new ort.Tensor("float32", imgData, [1, 3, 512, 512]);
-  const maskTensor = new ort.Tensor("float32", maskData, [1, 1, 512, 512]);
-  const outputs = await sess.run({ image: imgTensor, mask: maskTensor });
-  const outArr = outputs.output.data;
-
-  let maxVal = 0;
-  for (let i = 0; i < outArr.length; i++) {
-    if (outArr[i] > maxVal) maxVal = outArr[i];
-  }
-  const scale = maxVal <= 1.5 ? 255.0 : 1.0;
-
-  for (let py = 0; py < ch; py++) {
-    for (let px = 0; px < cw; px++) {
-      const i = py * 512 + px;
-      const f = feather[i];
-      if (f <= 0.001) continue;
-      const p = i * 3;
-      const rOut = Math.min(255, Math.max(0, outArr[i] * scale));
-      const gOut = Math.min(255, Math.max(0, outArr[hw + i] * scale));
-      const bOut = Math.min(255, Math.max(0, outArr[2 * hw + i] * scale));
-
-      const dstIdx = ((cropY + py) * w + (cropX + px)) * 4;
-      rgba[dstIdx] = Math.round(rOut * f + patchRgb[p] * (1 - f));
-      rgba[dstIdx + 1] = Math.round(gOut * f + patchRgb[p + 1] * (1 - f));
-      rgba[dstIdx + 2] = Math.round(bOut * f + patchRgb[p + 2] * (1 - f));
-    }
-  }
-}
-
-async function rgbaToPngBlob(rgba, w, h) {
-  const canvas = document.createElement("canvas");
-  canvas.width = w;
-  canvas.height = h;
-  canvas.getContext("2d").putImageData(new ImageData(rgba, w, h), 0, 0);
-  return new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
-}
-
-function getZoomRect(item) {
-  const { w, h, marks } = item;
-  const z = Math.min(w, h, 460);
-  if (marks && marks.length > 0) {
-    const m = marks[0];
-    const cx = m.cx ?? (m.x + m.w / 2);
-    const cy = m.cy ?? (m.y + m.h / 2);
-    const sx = Math.max(0, Math.min(w - z, Math.round(cx - z / 2)));
-    const sy = Math.max(0, Math.min(h - z, Math.round(cy - z / 2)));
-    return { sx, sy, z };
-  }
-  return { sx: w - z, sy: h - z, z };
-}
-
 function fitCompareWrap(w, h) {
+  const nw = w || el.compareBeforeImg.naturalWidth;
+  const nh = h || el.compareBeforeImg.naturalHeight;
+  if (!nw || !nh) return;
   const sw = Math.max(1, el.stage.clientWidth - 32);
-  const sh = Math.max(1, el.stage.clientHeight - 72);
-  if (!w || !h) return;
-  const scale = Math.min(sw / w, sh / h);
-  el.compareWrap.style.width = `${Math.max(1, Math.floor(w * scale))}px`;
-  el.compareWrap.style.height = `${Math.max(1, Math.floor(h * scale))}px`;
-}
-
-function drawCropToCanvas(canvas, rgba, w, h, sx, sy, cw, ch) {
-  const tmp = document.createElement("canvas");
-  tmp.width = w;
-  tmp.height = h;
-  tmp.getContext("2d").putImageData(new ImageData(rgba, w, h), 0, 0);
-  canvas.width = cw;
-  canvas.height = ch;
-  canvas.getContext("2d").drawImage(tmp, sx, sy, cw, ch, 0, 0, cw, ch);
+  const sh = Math.max(1, el.stage.clientHeight - 32);
+  const scale = Math.min(sw / nw, sh / nh);
+  el.compareWrap.style.width = `${Math.max(1, Math.floor(nw * scale))}px`;
+  el.compareWrap.style.height = `${Math.max(1, Math.floor(nh * scale))}px`;
 }
 
 function syncStatusFromSelection() {
-  if (isRunning) return;
+  if (activeJobId !== null) return;
   const sel = queue.find((x) => x.id === selectedId);
   if (!sel) {
-    setStatus(ortSession ? "ready" : "", ortSession ? "Sẵn sàng" : "Chưa nạp model", false);
+    setStatus(modelReady ? "ready" : "", modelReady ? "Sẵn sàng" : "Chưa nạp model", false);
     return;
   }
   if (sel.status === "done") {
@@ -286,17 +77,30 @@ function syncStatusFromSelection() {
 }
 
 function syncControls() {
-  const hasItems = queue.length > 0;
   const doneCount = queue.filter((x) => x.cleanBlob).length;
   const sel = queue.find((x) => x.id === selectedId);
+  const busy = activeJobId !== null;
 
-  el.btnAddMore.classList.toggle("hidden", !hasItems);
-  el.btnRerun.disabled = isRunning || !hasItems;
-  el.btnClear.disabled = isRunning || !hasItems;
+  el.btnAddMore.classList.toggle("hidden", queue.length === 0);
   el.btnDownloadZip.classList.toggle("hidden", doneCount < 2);
-  el.btnDownloadZip.disabled = isRunning || doneCount < 2;
+  el.btnDownloadZip.disabled = busy || doneCount < 2;
   el.btnDownloadOne.classList.toggle("hidden", !sel?.cleanBlob);
   el.btnDownloadOne.disabled = !sel?.cleanBlob;
+}
+
+function updateStripDot(item) {
+  const dot = el.filmstrip.querySelector(`.strip-item[data-id="${item.id}"] .strip-dot`);
+  if (!dot) return;
+  dot.className = "strip-dot " + (item.status === "done" || item.status === "skip" || item.status === "err" ? item.status : "");
+}
+
+function updateStripSelection() {
+  for (const card of el.filmstrip.children) {
+    const isSel = Number(card.dataset.id) === selectedId;
+    card.classList.toggle("selected", isSel);
+    const btn = card.querySelector(".strip-select");
+    if (btn) btn.setAttribute("aria-pressed", String(isSel));
+  }
 }
 
 function renderFilmstrip() {
@@ -312,6 +116,7 @@ function renderFilmstrip() {
     const isSel = item.id === selectedId;
     const card = document.createElement("div");
     card.className = "strip-item" + (isSel ? " selected" : "");
+    card.dataset.id = String(item.id);
 
     const selBtn = document.createElement("button");
     selBtn.className = "strip-select";
@@ -320,7 +125,7 @@ function renderFilmstrip() {
     selBtn.setAttribute("aria-label", item.file.name);
     selBtn.onclick = () => {
       selectedId = item.id;
-      renderFilmstrip();
+      updateStripSelection();
       renderPreview();
       syncControls();
       syncStatusFromSelection();
@@ -328,7 +133,9 @@ function renderFilmstrip() {
 
     const img = document.createElement("img");
     img.className = "strip-thumb";
-    img.src = item.thumbUrl;
+    img.loading = "lazy";
+    img.decoding = "async";
+    img.src = item.origUrl;
     img.alt = "";
     selBtn.appendChild(img);
 
@@ -341,7 +148,8 @@ function renderFilmstrip() {
     rm.setAttribute("aria-label", `Xóa ${item.file.name}`);
     rm.textContent = "✕";
     rm.onclick = () => {
-      if (item.thumbUrl) URL.revokeObjectURL(item.thumbUrl);
+      URL.revokeObjectURL(item.origUrl);
+      if (item.cleanUrl) URL.revokeObjectURL(item.cleanUrl);
       queue = queue.filter((x) => x.id !== item.id);
       if (selectedId === item.id) selectedId = queue[0]?.id ?? null;
       renderFilmstrip();
@@ -359,199 +167,127 @@ function renderPreview() {
   const item = queue.find((x) => x.id === selectedId);
   if (!item) {
     el.dropzone.classList.remove("hidden");
-    el.previewCanvas.classList.add("hidden");
+    el.previewImg.classList.add("hidden");
     el.compareWrap.classList.add("hidden");
-    el.modeBar.classList.add("hidden");
     return;
   }
 
   el.dropzone.classList.add("hidden");
-  if (!item.origRgba) {
-    el.previewCanvas.classList.add("hidden");
+
+  if (!item.cleanUrl) {
     el.compareWrap.classList.add("hidden");
-    el.modeBar.classList.add("hidden");
+    el.previewImg.classList.remove("hidden");
+    if (el.previewImg.src !== item.origUrl) el.previewImg.src = item.origUrl;
     return;
   }
 
-  const { w, h, origRgba, cleanRgba } = item;
-  if (!cleanRgba) {
-    el.compareWrap.classList.add("hidden");
-    el.modeBar.classList.add("hidden");
-    el.previewCanvas.classList.remove("hidden");
-    el.previewCanvas.width = w;
-    el.previewCanvas.height = h;
-    el.previewCanvas.getContext("2d").putImageData(new ImageData(origRgba, w, h), 0, 0);
-    return;
-  }
-
-  el.modeBar.classList.remove("hidden");
-  const btns = [
-    [el.btnModeDiff, "diff"],
-    [el.btnModeZoom, "zoom"],
-    [el.btnModeClean, "clean"],
-  ];
-  for (const [btn, key] of btns) {
-    const active = viewMode === key;
-    btn.classList.toggle("active", active);
-    btn.setAttribute("aria-pressed", String(active));
-  }
-
-  if (viewMode === "clean") {
-    el.compareWrap.classList.add("hidden");
-    el.previewCanvas.classList.remove("hidden");
-    el.previewCanvas.width = w;
-    el.previewCanvas.height = h;
-    el.previewCanvas.getContext("2d").putImageData(new ImageData(cleanRgba, w, h), 0, 0);
-    return;
-  }
-
-  el.previewCanvas.classList.add("hidden");
+  el.previewImg.classList.add("hidden");
   el.compareWrap.classList.remove("hidden");
-
-  if (viewMode === "zoom") {
-    const { sx, sy, z } = getZoomRect(item);
-    drawCropToCanvas(el.compareBeforeCanvas, origRgba, w, h, sx, sy, z, z);
-    drawCropToCanvas(el.compareAfterCanvas, cleanRgba, w, h, sx, sy, z, z);
-    fitCompareWrap(z, z);
-  } else {
-    el.compareBeforeCanvas.width = w;
-    el.compareBeforeCanvas.height = h;
-    el.compareBeforeCanvas.getContext("2d").putImageData(new ImageData(origRgba, w, h), 0, 0);
-    el.compareAfterCanvas.width = w;
-    el.compareAfterCanvas.height = h;
-    el.compareAfterCanvas.getContext("2d").putImageData(new ImageData(cleanRgba, w, h), 0, 0);
-    fitCompareWrap(w, h);
-  }
-
+  if (el.compareBeforeImg.src !== item.origUrl) el.compareBeforeImg.src = item.origUrl;
+  if (el.compareAfterImg.src !== item.cleanUrl) el.compareAfterImg.src = item.cleanUrl;
+  fitCompareWrap(item.w, item.h);
   el.compareWrap.style.setProperty("--split", `${splitPct}%`);
   el.compareSlider.value = String(splitPct);
 }
 
-async function processQueue(forceAll = false) {
-  if (isRunning) {
-    rerunPending = true;
-    return;
-  }
-  if (queue.length === 0) return;
-
-  isRunning = true;
-  el.stage.setAttribute("aria-busy", "true");
-  syncControls();
-
-  try {
-    if (forceAll) {
-      for (const it of queue) {
-        it.status = "pending";
-        it.cleanRgba = null;
-        it.cleanBlob = null;
-        it.marks = null;
-      }
-      renderFilmstrip();
-      renderPreview();
-    }
-
-    const sess = await ensureModelLoaded();
-    const opts = {
-      forceLarge: el.optForceLarge.checked,
-      forceAi: el.optForceAi.checked,
-    };
-
-    while (true) {
-      const idx = queue.findIndex((x) => x.status === "pending");
-      if (idx === -1) break;
-      const item = queue[idx];
-      item.status = "processing";
-
-      if (!item.origRgba) {
-        const dec = await decodeImageFile(item.file);
-        item.w = dec.w;
-        item.h = dec.h;
-        item.origRgba = dec.origRgba;
-        if (selectedId === item.id) renderPreview();
-      }
-
-      const doneOrSkip = queue.filter((x) => x.status === "done" || x.status === "skip").length;
-      setStatus("", `Đang xóa ${doneOrSkip + 1}/${queue.length}...`, true);
-      setProgress(true, (doneOrSkip / queue.length) * 100);
-
-      const t0 = performance.now();
-      const { sparkles, pill } = detectWatermarks(item.origRgba, item.w, item.h, opts);
-      const marks = [...sparkles, ...(pill ? [pill] : [])];
-
-      if (marks.length === 0) {
-        item.status = "skip";
-        item.marks = [];
-      } else {
-        const workRgba = new Uint8ClampedArray(item.origRgba);
-        for (const mk of marks) {
-          await runLamaPatch(sess, workRgba, item.w, item.h, mk);
-        }
-        item.marks = marks;
-        item.cleanRgba = workRgba;
-        item.cleanBlob = await rgbaToPngBlob(workRgba, item.w, item.h);
-        item.dt = ((performance.now() - t0) / 1000).toFixed(2);
-        item.status = "done";
-      }
-
-      if (selectedId === item.id) {
-        if (item.status === "done") viewMode = "diff";
-        renderPreview();
-        syncStatusFromSelection();
-      }
-      renderFilmstrip();
-      syncControls();
-    }
-
-    setProgress(true, 100);
-    setTimeout(() => setProgress(false), 600);
-  } catch (err) {
-    setProgress(false);
-    setStatus("error", `Lỗi: ${err.message}`, false);
-  } finally {
-    isRunning = false;
+function pumpWorker() {
+  if (activeJobId !== null) return;
+  const item = queue.find((x) => x.status === "pending");
+  if (!item) {
     el.stage.setAttribute("aria-busy", "false");
     syncControls();
     syncStatusFromSelection();
-    if (rerunPending) {
-      rerunPending = false;
-      processQueue(false);
+    if (queue.length > 0) {
+      setProgress(true, 100);
+      setTimeout(() => {
+        if (activeJobId === null) setProgress(false);
+      }, 600);
     }
+    return;
   }
+
+  activeJobId = item.id;
+  item.status = "processing";
+  el.stage.setAttribute("aria-busy", "true");
+  syncControls();
+
+  const finished = queue.filter((x) => x.status === "done" || x.status === "skip" || x.status === "err").length;
+  setStatus("", `Đang xóa ${finished + 1}/${queue.length}...`, true);
+  setProgress(true, (finished / queue.length) * 100);
+
+  worker.postMessage({ type: "process", id: item.id, file: item.file });
 }
 
-async function addFiles(fileList) {
-  const valid = [...fileList].filter((f) => /\.(png|jpe?g|webp)$/i.test(f.name) && !/_sach\.png$/i.test(f.name));
+worker.onmessage = (e) => {
+  const msg = e.data;
+  if (msg.type === "status") {
+    setStatus(msg.state, msg.text, msg.spinning);
+    if (msg.progress !== null) setProgress(true, msg.progress);
+    return;
+  }
+  if (msg.type === "modelReady") {
+    modelReady = true;
+    if (activeJobId === null) syncStatusFromSelection();
+    return;
+  }
+  if (msg.type === "done" || msg.type === "error") {
+    const item = queue.find((x) => x.id === msg.id);
+    if (item) {
+      if (msg.type === "done") {
+        item.w = msg.w;
+        item.h = msg.h;
+        item.status = msg.status;
+        item.dt = msg.dt || "";
+        item.cleanBlob = msg.cleanBlob || null;
+        item.cleanUrl = msg.cleanBlob ? URL.createObjectURL(msg.cleanBlob) : null;
+      } else {
+        item.status = "err";
+        item.errMsg = msg.message || "Lỗi xử lý";
+      }
+      updateStripDot(item);
+      if (selectedId === item.id) {
+        renderPreview();
+      }
+    }
+    activeJobId = null;
+    syncControls();
+    pumpWorker();
+  }
+};
+
+worker.onerror = (err) => {
+  activeJobId = null;
+  el.stage.setAttribute("aria-busy", "false");
+  setProgress(false);
+  setStatus("error", `Lỗi worker: ${err.message || "Không xác định"}`, false);
+  syncControls();
+};
+
+function addFiles(fileList) {
+  const valid = [...fileList].filter((f) => f && isValidImageName(f.name));
   if (valid.length === 0) return;
 
   for (const file of valid) {
     const item = {
       id: nextId++,
       file,
-      thumbUrl: URL.createObjectURL(file),
+      origUrl: URL.createObjectURL(file),
+      cleanUrl: null,
+      cleanBlob: null,
       w: 0,
       h: 0,
-      origRgba: null,
-      cleanRgba: null,
-      cleanBlob: null,
-      marks: null,
       status: "pending",
       dt: "",
       errMsg: "",
     };
     queue.push(item);
-    selectedId = item.id;
-    decodeImageFile(file).then(({ w, h, origRgba }) => {
-      item.w = w;
-      item.h = h;
-      item.origRgba = origRgba;
-      if (selectedId === item.id) renderPreview();
-    });
+    if (selectedId === null) selectedId = item.id;
   }
 
   renderFilmstrip();
   renderPreview();
   syncControls();
-  processQueue(false);
+  pumpWorker();
 }
 
 async function readDroppedEntries(dataTransfer) {
@@ -560,25 +296,28 @@ async function readDroppedEntries(dataTransfer) {
     .map((it) => it.webkitGetAsEntry?.())
     .filter(Boolean);
 
+  if (entries.length === 0) return [...dataTransfer.files];
+
+  setStatus("", "Đang quét thư mục...", true);
+
   async function walk(entry) {
     if (entry.isFile) {
-      const f = await new Promise((res) => entry.file(res));
-      out.push(f);
+      if (!isValidImageName(entry.name)) return;
+      const f = await new Promise((res) => entry.file(res, () => res(null)));
+      if (f) out.push(f);
     } else if (entry.isDirectory) {
       const reader = entry.createReader();
       while (true) {
-        const batch = await new Promise((res) => reader.readEntries(res));
+        const batch = await new Promise((res) => reader.readEntries(res, () => res([])));
         if (!batch.length) break;
         for (const sub of batch) await walk(sub);
       }
     }
   }
 
-  if (entries.length > 0) {
-    for (const ent of entries) await walk(ent);
-    return out;
-  }
-  return [...dataTransfer.files];
+  for (const ent of entries) await walk(ent);
+  out.sort((a, b) => a.name.localeCompare(b.name));
+  return out;
 }
 
 // Event bindings
@@ -586,25 +325,10 @@ el.fileInput.onchange = (e) => {
   addFiles(e.target.files);
   e.target.value = "";
 };
-el.folderInput.onchange = (e) => {
-  addFiles(e.target.files);
-  el.optionsMenu.open = false;
-  e.target.value = "";
-};
-el.modelFileInput.onchange = async (e) => {
-  const f = e.target.files?.[0];
-  el.optionsMenu.open = false;
-  e.target.value = "";
-  if (f) await ensureModelLoaded(f);
-};
 
 el.btnPickEmpty.onclick = (e) => {
   e.stopPropagation();
   el.fileInput.click();
-};
-el.btnPickFolderEmpty.onclick = (e) => {
-  e.stopPropagation();
-  el.folderInput.click();
 };
 el.dropzone.onclick = () => el.fileInput.click();
 el.dropzone.onkeydown = (e) => {
@@ -628,28 +352,6 @@ window.addEventListener("drop", async (e) => {
   addFiles(files);
 });
 
-el.btnRerun.onclick = () => {
-  el.optionsMenu.open = false;
-  processQueue(true);
-};
-
-el.btnClear.onclick = () => {
-  for (const item of queue) {
-    if (item.thumbUrl) URL.revokeObjectURL(item.thumbUrl);
-  }
-  queue = [];
-  selectedId = null;
-  el.optionsMenu.open = false;
-  renderFilmstrip();
-  renderPreview();
-  syncControls();
-  syncStatusFromSelection();
-};
-
-el.btnModeDiff.onclick = () => { viewMode = "diff"; renderPreview(); };
-el.btnModeZoom.onclick = () => { viewMode = "zoom"; renderPreview(); };
-el.btnModeClean.onclick = () => { viewMode = "clean"; renderPreview(); };
-
 el.compareSlider.oninput = (e) => {
   splitPct = Number(e.target.value);
   el.compareWrap.style.setProperty("--split", `${splitPct}%`);
@@ -660,15 +362,15 @@ el.compareSlider.ondblclick = () => {
   el.compareWrap.style.setProperty("--split", "50%");
 };
 
+el.compareBeforeImg.onload = () => {
+  const sel = queue.find((x) => x.id === selectedId);
+  if (sel?.cleanUrl) fitCompareWrap(sel.w, sel.h);
+};
+
 if (typeof ResizeObserver !== "undefined") {
   new ResizeObserver(() => {
     const sel = queue.find((x) => x.id === selectedId);
-    if (!sel?.cleanRgba) return;
-    if (viewMode === "diff") fitCompareWrap(sel.w, sel.h);
-    else if (viewMode === "zoom") {
-      const { z } = getZoomRect(sel);
-      fitCompareWrap(z, z);
-    }
+    if (sel?.cleanUrl) fitCompareWrap(sel.w, sel.h);
   }).observe(el.stage);
 }
 
@@ -679,24 +381,6 @@ window.addEventListener("paste", (e) => {
     .map((it) => it.getAsFile())
     .filter(Boolean);
   if (files.length > 0) addFiles(files);
-});
-
-window.addEventListener("click", (e) => {
-  if (el.optionsMenu.open && !el.optionsMenu.contains(e.target)) {
-    el.optionsMenu.open = false;
-  }
-});
-
-window.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && el.optionsMenu.open) {
-    el.optionsMenu.open = false;
-    return;
-  }
-  const tag = document.activeElement?.tagName;
-  if (tag === "INPUT" || tag === "TEXTAREA") return;
-  const map = { "1": el.btnModeDiff, "2": el.btnModeZoom, "3": el.btnModeClean };
-  const btn = map[e.key];
-  if (btn && !el.modeBar.classList.contains("hidden")) btn.click();
 });
 
 el.btnDownloadOne.onclick = () => {
@@ -727,12 +411,4 @@ el.btnDownloadZip.onclick = async () => {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 };
 
-// Auto-load from browser Cache Storage on startup if already cached
-(async () => {
-  if (typeof caches === "undefined") return;
-  const cache = await caches.open(CACHE_NAME);
-  const hit = await cache.match(MODEL_URL);
-  if (hit) {
-    ensureModelLoaded();
-  }
-})();
+worker.postMessage({ type: "preload" });
