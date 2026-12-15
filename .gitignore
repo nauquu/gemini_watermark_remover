@@ -1,0 +1,10 @@
+*.onnx
+*.pt
+*.spec
+*_sach.png
+dist/
+build/
+.venv/
+__pycache__/
+.DS_Store
+Thumbs.db

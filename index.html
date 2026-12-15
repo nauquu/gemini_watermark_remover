@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Xóa Logo Gemini</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" />
+  <link rel="stylesheet" href="styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.all.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+</head>
+<body>
+  <header class="top-bar">
+    <div class="brand-group">
+      <h1 class="brand-title">Xóa Logo Gemini</h1>
+      <div class="status-inline" role="status" aria-live="polite">
+        <span id="statusDot" class="status-dot" aria-hidden="true"></span>
+        <span id="statusSpinner" class="spinner hidden" aria-hidden="true"></span>
+        <span id="statusText">Sẵn sàng</span>
+      </div>
+    </div>
+
+    <div class="toolbar">
+      <label id="btnAddMore" class="btn-tool file-btn hidden">
+        <span>Thêm ảnh</span>
+        <input id="fileInput" class="sr-only" type="file" accept="image/png,image/jpeg,image/webp" multiple />
+      </label>
+
+      <details id="optionsMenu" class="options-menu">
+        <summary class="btn-tool">Tùy chọn</summary>
+        <div class="menu-popover">
+          <label class="btn-tool menu-btn file-btn">
+            <span>Chọn thư mục</span>
+            <input id="folderInput" class="sr-only" type="file" webkitdirectory multiple />
+          </label>
+          <label class="btn-tool menu-btn file-btn">
+            <span>Nạp model .onnx</span>
+            <input id="modelFileInput" class="sr-only" type="file" accept=".onnx" />
+          </label>
+          <div class="menu-sep"></div>
+          <label class="check-row">
+            <input id="optForceLarge" type="checkbox" />
+            <span>Ép xóa sao lớn</span>
+          </label>
+          <label class="check-row">
+            <input id="optForceAi" type="checkbox" />
+            <span>Ép xóa nhãn AI sát góc</span>
+          </label>
+          <div class="menu-sep"></div>
+          <button id="btnRerun" class="btn-tool menu-btn" type="button" disabled>Chạy lại</button>
+          <button id="btnClear" class="btn-tool menu-btn" type="button" disabled>Xóa hết</button>
+        </div>
+      </details>
+
+      <button id="btnDownloadZip" class="btn-tool hidden" type="button">Tải .zip</button>
+      <button id="btnDownloadOne" class="btn-primary hidden" type="button">Tải xuống</button>
+    </div>
+  </header>
+
+  <div id="progressTrack" class="progress-track hidden" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+    <div id="progressFill" class="progress-fill"></div>
+  </div>
+
+  <main id="stage" class="stage" aria-busy="false">
+    <div id="dropzone" class="dropzone" role="button" tabindex="0" aria-label="Kéo thả ảnh hoặc nhấn để chọn ảnh">
+      <div class="dropzone-title">Kéo thả hoặc dán ảnh (Ctrl+V)</div>
+      <div class="dropzone-sub">Tự động xóa logo trực tiếp trên trình duyệt (PNG, JPG, WebP)</div>
+      <div class="dropzone-actions">
+        <button id="btnPickEmpty" class="btn-primary" type="button">Chọn ảnh</button>
+        <button id="btnPickFolderEmpty" class="btn-tool" type="button">Chọn thư mục</button>
+      </div>
+    </div>
+
+    <canvas id="previewCanvas" class="preview-canvas hidden"></canvas>
+
+    <div id="compareWrap" class="compare-wrap hidden">
+      <canvas id="compareBeforeCanvas" class="compare-canvas"></canvas>
+      <canvas id="compareAfterCanvas" class="compare-canvas compare-after"></canvas>
+      <div id="compareDivider" class="compare-divider" aria-hidden="true">
+        <span class="compare-knob"></span>
+      </div>
+      <span class="compare-tag compare-tag-left" aria-hidden="true">Cũ</span>
+      <span class="compare-tag compare-tag-right" aria-hidden="true">Mới</span>
+      <input id="compareSlider" class="compare-slider" type="range" min="0" max="100" value="50" aria-label="Thanh so sánh ảnh cũ và ảnh mới" />
+    </div>
+
+    <div id="modeBar" class="mode-bar hidden" role="group" aria-label="Chế độ xem">
+      <button id="btnModeDiff" class="btn-tool active" type="button" aria-pressed="true" title="Phím tắt: 1">So sánh</button>
+      <button id="btnModeZoom" class="btn-tool" type="button" aria-pressed="false" title="Phím tắt: 2">Góc 1:1</button>
+      <button id="btnModeClean" class="btn-tool" type="button" aria-pressed="false" title="Phím tắt: 3">Ảnh mới</button>
+    </div>
+  </main>
+
+  <div id="filmstrip" class="filmstrip hidden" aria-label="Danh sách ảnh"></div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
