@@ -198,6 +198,37 @@ function downsampleGray(gray, w, h, ds) {
   return { gray: out, w: dw, h: dh };
 }
 
+function isValidSparkle(s) {
+  return s.qmin >= 0.22 && s.qmean >= 0.34 && s.incc >= 0.30 && s.margin >= 10.0;
+}
+
+function verifyNativeSparkle(gray, gx, gy, rx, ry, ox, oy, cand, ds) {
+  const step = Math.max(2, ds);
+  let best = null;
+  for (const dr of [-ds, 0, ds]) {
+    const r = Math.max(18, Math.round(cand.r + dr));
+    const sp = buildSparseAstroid(r);
+    const ts = sp.side;
+    if (ts >= rx || ts >= ry) continue;
+    const baseX = Math.round(cand.cx - ox - ts / 2);
+    const baseY = Math.round(cand.cy - oy - ts / 2);
+    for (let dy = -ds; dy <= ds; dy += step) {
+      const y0 = baseY + dy;
+      if (y0 < 0 || y0 + ts > ry) continue;
+      for (let dx = -ds; dx <= ds; dx += step) {
+        const x0 = baseX + dx;
+        if (x0 < 0 || x0 + ts > rx) continue;
+        const s = evalSparkleFull(gray, gx, gy, rx, x0, y0, sp);
+        const score = s.qmin + s.qmean + s.incc;
+        if (isValidSparkle(s) && (!best || score > best.score)) {
+          best = { score, cx: ox + x0 + ts / 2, cy: oy + y0 + ts / 2, r, source: "auto" };
+        }
+      }
+    }
+  }
+  return best;
+}
+
 function scanSparkleRoi(gray, gx, gy, rw, rh, ox, oy, w, h, ds, diagOnly) {
   const mSide = Math.min(w, h);
   const rMin = Math.max(ds > 1 ? 10 : 18, Math.round((mSide * 0.016) / ds));
@@ -249,10 +280,10 @@ function scanSparkleRoi(gray, gx, gy, rw, rh, ox, oy, w, h, ds, diagOnly) {
       }
       if (bestG >= 0.25) {
         tried.push({ x: bestX, y: bestY });
-        const { qmin, qmean, incc, margin } = evalSparkleFull(gray, gx, gy, rw, bestX, bestY, sp);
-        if (qmin >= 0.22 && qmean >= 0.34 && incc >= 0.30 && margin >= 10.0) {
+        const s = evalSparkleFull(gray, gx, gy, rw, bestX, bestY, sp);
+        if (isValidSparkle(s)) {
           cands.push({
-            score: qmin + qmean + incc,
+            score: s.qmin + s.qmean + s.incc,
             cx: ox + (bestX + ts / 2) * ds,
             cy: oy + (bestY + ts / 2) * ds,
             r: r * ds,
@@ -292,7 +323,11 @@ function detectSparkles(rgba, w, h) {
     } else {
       const d = downsampleGray(gray, rx, ry, ds);
       const dg = sobel3x3(d.gray, d.w, d.h);
-      cands = scanSparkleRoi(d.gray, dg.gx, dg.gy, d.w, d.h, ox, oy, w, h, ds, false);
+      const dsCands = scanSparkleRoi(d.gray, dg.gx, dg.gy, d.w, d.h, ox, oy, w, h, ds, false);
+      for (const c of dsCands) {
+        const verified = verifyNativeSparkle(gray, gx, gy, rx, ry, ox, oy, c, ds);
+        if (verified) cands.push(verified);
+      }
     }
   }
 
@@ -315,7 +350,15 @@ function detectSparkles(rgba, w, h) {
     }
     const res = probeExactSlot(gx, gy, rx, ry, scx - ox, scy - oy, sr);
     if (res.top2 >= t2Min && res.top3 >= t3Min) {
-      kept.push({ cx: ox + res.cx, cy: oy + res.cy, r: res.r, source: "slot" });
+      const sp = buildSparseAstroid(res.r);
+      const x0 = Math.round(res.cx - sp.side / 2);
+      const y0 = Math.round(res.cy - sp.side / 2);
+      if (x0 >= 0 && y0 >= 0 && x0 + sp.side <= rx && y0 + sp.side <= ry) {
+        const s = evalSparkleFull(gray, gx, gy, rx, x0, y0, sp);
+        if (s.incc >= 0.25 && s.margin >= 3.0 && s.qmean >= 0.22) {
+          kept.push({ cx: ox + res.cx, cy: oy + res.cy, r: res.r, source: "slot" });
+        }
+      }
     }
   }
 
