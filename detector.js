@@ -178,6 +178,93 @@ function probeExactSlot(gx, gy, roiW, roiH, cxEst, cyEst, rEst) {
   return { top2: bestTop2, top3: bestTop3, cx: bestCx, cy: bestCy, r: bestR };
 }
 
+function downsampleGray(gray, w, h, ds) {
+  const dw = Math.floor(w / ds);
+  const dh = Math.floor(h / ds);
+  const out = new Float32Array(dw * dh);
+  const inv = 1 / (ds * ds);
+  for (let y = 0; y < dh; y++) {
+    const sy0 = y * ds;
+    for (let x = 0; x < dw; x++) {
+      const sx0 = x * ds;
+      let sum = 0;
+      for (let dy = 0; dy < ds; dy++) {
+        const row = (sy0 + dy) * w + sx0;
+        for (let dx = 0; dx < ds; dx++) sum += gray[row + dx];
+      }
+      out[y * dw + x] = sum * inv;
+    }
+  }
+  return { gray: out, w: dw, h: dh };
+}
+
+function scanSparkleRoi(gray, gx, gy, rw, rh, ox, oy, w, h, ds, diagOnly) {
+  const mSide = Math.min(w, h);
+  const rMin = Math.max(ds > 1 ? 10 : 18, Math.round((mSide * 0.016) / ds));
+  const rMax = Math.min(130, Math.round((mSide * 0.055) / ds));
+  const step = Math.max(2, Math.floor((rMax - rMin) / 18));
+
+  const cands = [];
+  for (let r = rMin; r <= rMax; r += step) {
+    const sp = buildSparseAstroid(r);
+    const ts = sp.side;
+    if (ts >= rh || ts >= rw) continue;
+    const maxDiag = Math.max(24, 0.45 * r * ds);
+    const stride = Math.max(4, Math.floor(r * 0.14));
+    const refWin = Math.max(3, Math.ceil(stride * 0.6));
+
+    const peaks = [];
+    for (let y = 0; y <= rh - ts; y += stride) {
+      const distB = h - (oy + (y + ts / 2) * ds);
+      for (let x = 0; x <= rw - ts; x += stride) {
+        if (diagOnly) {
+          const distR = w - (ox + (x + ts / 2) * ds);
+          if (Math.abs(distR - distB) > maxDiag) continue;
+        }
+        const g = evalSparseGncc(gx, gy, rw, x, y, sp);
+        if (g >= 0.20) {
+          peaks.push({ g, x, y });
+        }
+      }
+    }
+    peaks.sort((a, b) => b.g - a.g);
+
+    // Refine top 2 separated coarse peaks at stride 1
+    const tried = [];
+    for (const pk of peaks) {
+      if (tried.length >= 2) break;
+      if (tried.some((t) => Math.abs(t.x - pk.x) < r && Math.abs(t.y - pk.y) < r)) continue;
+      let bestG = -1, bestX = pk.x, bestY = pk.y;
+      const yLo = Math.max(0, pk.y - refWin), yHi = Math.min(rh - ts, pk.y + refWin);
+      const xLo = Math.max(0, pk.x - refWin), xHi = Math.min(rw - ts, pk.x + refWin);
+      for (let y = yLo; y <= yHi; y++) {
+        for (let x = xLo; x <= xHi; x++) {
+          const g = evalSparseGncc(gx, gy, rw, x, y, sp);
+          if (g > bestG) {
+            bestG = g;
+            bestX = x;
+            bestY = y;
+          }
+        }
+      }
+      if (bestG >= 0.25) {
+        tried.push({ x: bestX, y: bestY });
+        const { qmin, qmean, incc, margin } = evalSparkleFull(gray, gx, gy, rw, bestX, bestY, sp);
+        if (qmin >= 0.22 && qmean >= 0.34 && incc >= 0.30 && margin >= 10.0) {
+          cands.push({
+            score: qmin + qmean + incc,
+            cx: ox + (bestX + ts / 2) * ds,
+            cy: oy + (bestY + ts / 2) * ds,
+            r: r * ds,
+            source: "auto",
+          });
+        }
+      }
+    }
+  }
+  return cands;
+}
+
 function detectSparkles(rgba, w, h) {
   const mSide = Math.min(w, h);
   const rx = Math.min(w, Math.max(300, Math.floor(mSide * 0.30)));
@@ -196,63 +283,16 @@ function detectSparkles(rgba, w, h) {
   }
   const { gx, gy } = sobel3x3(gray, rx, ry);
 
-  const rMin = Math.max(18, Math.round(mSide * 0.016));
-  const rMax = Math.min(130, Math.round(mSide * 0.055));
-  const step = Math.max(2, Math.floor((rMax - rMin) / 18));
-
-  const cands = [];
-  for (let r = rMin; r <= rMax; r += step) {
-    const sp = buildSparseAstroid(r);
-    const ts = sp.side;
-    if (ts >= ry || ts >= rx) continue;
-    const maxDiag = Math.max(24, 0.45 * r);
-
-    // Coarse scan stride 4 along bottom-right diagonal band
-    const peaks = [];
-    for (let y = 0; y <= ry - ts; y += 4) {
-      const distB = h - (oy + y + ts / 2);
-      for (let x = 0; x <= rx - ts; x += 4) {
-        const distR = w - (ox + x + ts / 2);
-        if (Math.abs(distR - distB) > maxDiag) continue;
-        const g = evalSparseGncc(gx, gy, rx, x, y, sp);
-        if (g >= 0.20) {
-          peaks.push({ g, x, y });
-        }
-      }
-    }
-    peaks.sort((a, b) => b.g - a.g);
-
-    // Refine top 2 separated coarse peaks at stride 1
-    const tried = [];
-    for (const pk of peaks) {
-      if (tried.length >= 2) break;
-      if (tried.some((t) => Math.abs(t.x - pk.x) < r && Math.abs(t.y - pk.y) < r)) continue;
-      let bestG = -1, bestX = pk.x, bestY = pk.y;
-      const yLo = Math.max(0, pk.y - 3), yHi = Math.min(ry - ts, pk.y + 3);
-      const xLo = Math.max(0, pk.x - 3), xHi = Math.min(rx - ts, pk.x + 3);
-      for (let y = yLo; y <= yHi; y++) {
-        for (let x = xLo; x <= xHi; x++) {
-          const g = evalSparseGncc(gx, gy, rx, x, y, sp);
-          if (g > bestG) {
-            bestG = g;
-            bestX = x;
-            bestY = y;
-          }
-        }
-      }
-      if (bestG >= 0.25) {
-        tried.push({ x: bestX, y: bestY });
-        const { qmin, qmean, incc, margin } = evalSparkleFull(gray, gx, gy, rx, bestX, bestY, sp);
-        if (qmin >= 0.22 && qmean >= 0.34 && incc >= 0.30 && margin >= 10.0) {
-          cands.push({
-            score: qmin + qmean + incc,
-            cx: ox + bestX + ts / 2,
-            cy: oy + bestY + ts / 2,
-            r,
-            source: "auto",
-          });
-        }
-      }
+  let cands = scanSparkleRoi(gray, gx, gy, rx, ry, ox, oy, w, h, 1, true);
+  if (cands.length === 0) {
+    // Fallback: scan full bottom-right ROI (handles unevenly cropped or off-diagonal logos)
+    const ds = Math.max(1, Math.round(Math.max(rx, ry) / 320));
+    if (ds === 1) {
+      cands = scanSparkleRoi(gray, gx, gy, rx, ry, ox, oy, w, h, 1, false);
+    } else {
+      const d = downsampleGray(gray, rx, ry, ds);
+      const dg = sobel3x3(d.gray, d.w, d.h);
+      cands = scanSparkleRoi(d.gray, dg.gx, dg.gy, d.w, d.h, ox, oy, w, h, ds, false);
     }
   }
 
